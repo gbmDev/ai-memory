@@ -1,0 +1,72 @@
+name: Daily upstream sync
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: gbm-daily-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'gbmDev/ai-memory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Sync main and propose upstream changes for human review
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/gbmDev/ai-memory"
+          upstream=$(gh api repos/akitaonrails/ai-memory/branches/main --jq .commit.sha)
+          [[ "$upstream" =~ ^[0-9a-f]{40}$ ]]
+          ahead() {
+            gh api "$repo/compare/$1...$upstream?per_page=1" --jq .ahead_by
+          }
+          echo "Upstream: $upstream" >> "$GITHUB_STEP_SUMMARY"
+          pending=$(ahead main)
+          if [[ "$pending" != 0 ]]; then
+            gh api -X POST "$repo/merge-upstream" -f branch=main
+            [[ $(ahead main) == 0 ]] || exit 1
+          fi
+          main=$(gh api "$repo/branches/main" --jq .commit.sha)
+          echo "Fork main: $main" >> "$GITHUB_STEP_SUMMARY"
+          changes=$(ahead gbm%2Fcustom)
+          if [[ "$changes" == 0 ]]; then
+            echo 'No upstream changes pending.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          existing=$(gh api --paginate "$repo/pulls?state=open&base=gbm%2Fcustom&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == "gbmDev/ai-memory" and (.head.ref | startswith("gbm/upstream-"))) | .html_url')
+          if [[ -n "$existing" ]]; then
+            echo "Review already pending: $existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="gbm/upstream-$upstream"
+          prior=$(gh api "$repo/pulls?state=closed&base=gbm%2Fcustom&head=gbmDev:$branch" --jq 'length')
+          if [[ "$prior" != 0 ]]; then
+            echo 'This revision was already reviewed. Check the closed PR.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ref=$(gh api "$repo/git/matching-refs/heads/$branch" --jq ".[] | select(.ref == \"refs/heads/$branch\") | .object.sha")
+          if [[ -z "$ref" ]]; then
+            gh api -X POST "$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$main" --silent
+          elif [[ "$ref" != "$main" ]]; then
+            echo 'Existing proposal branch has changed. Review it manually.' >&2
+            exit 1
+          fi
+          gh api -X POST "$repo/pulls" -f head="$branch" -f base=gbm/custom \
+            -f title="Upstream ai-memory ${upstream:0:12}" \
+            -f body="Upstream: https://github.com/akitaonrails/ai-memory/commit/$upstream
+
+          Snapshot of fork main: $main. Review conflicts on this proposal branch only.
+          Update the proposal with gbm/custom and approve workflow runs if prompted.
+          Require contracts, verify Windows backup rotation and scoped dry runs, and check external maintenance compatibility before deployment.
+          Manual review and merge only." --jq .html_url >> "$GITHUB_STEP_SUMMARY"
