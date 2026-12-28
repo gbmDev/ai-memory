@@ -7,6 +7,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 concurrency:
   group: gbm-daily-upstream
@@ -38,6 +39,12 @@ jobs:
           fi
           main=$(gh api "$repo/branches/main" --jq .commit.sha)
           echo "Fork main: $main" >> "$GITHUB_STEP_SUMMARY"
+          dispatch() {
+            local proposal="$1" number="$2"
+            [[ "$proposal" =~ ^gbm/upstream-[0-9a-f]{40}$ && "$number" =~ ^[0-9]+$ ]] || return 1
+            gh workflow run gbm-proposal-contracts.yml --repo "$GITHUB_REPOSITORY" \
+              --ref "$proposal" -f "pr=$number"
+          }
           changes=$(ahead gbm%2Fcustom)
           if [[ "$changes" == 0 ]]; then
             echo 'No upstream changes pending.' >> "$GITHUB_STEP_SUMMARY"
@@ -47,6 +54,15 @@ jobs:
             --jq '.[] | select(.head.repo.full_name == "gbmDev/ai-memory" and (.head.ref | startswith("gbm/upstream-"))) | .html_url')
           if [[ -n "$existing" ]]; then
             echo "Review already pending: $existing" >> "$GITHUB_STEP_SUMMARY"
+            # Recover a failed dispatch without rerunning failed tests or trusting edited branches.
+            if [[ "$existing" =~ ^https://github.com/gbmDev/ai-memory/pull/([0-9]+)$ ]]; then
+              number=${BASH_REMATCH[1]}
+              proposal=$(gh api "$repo/pulls/$number" --jq ".head | select(.sha == \"$main\") | .ref")
+              if [[ -n "$proposal" ]]; then
+                runs=$(gh api "$repo/actions/workflows/gbm-proposal-contracts.yml/runs?branch=$proposal&head_sha=$main" --jq .total_count)
+                if [[ "$runs" == 0 ]]; then dispatch "$proposal" "$number"; fi
+              fi
+            fi
             exit 0
           fi
           branch="gbm/upstream-$upstream"
@@ -62,11 +78,13 @@ jobs:
             echo 'Existing proposal branch has changed. Review it manually.' >&2
             exit 1
           fi
-          gh api -X POST "$repo/pulls" -f head="$branch" -f base=gbm/custom \
+          number=$(gh api -X POST "$repo/pulls" -f head="$branch" -f base=gbm/custom \
             -f title="Upstream ai-memory ${upstream:0:12}" \
             -f body="Upstream: https://github.com/akitaonrails/ai-memory/commit/$upstream
 
           Snapshot of fork main: $main. Review conflicts on this proposal branch only.
-          Update the proposal with gbm/custom and approve workflow runs if prompted.
+          The Windows contracts run automatically. Update the proposal with gbm/custom before integration.
           Require contracts, verify Windows backup rotation and scoped dry runs, and check external maintenance compatibility before deployment.
-          Manual review and merge only." --jq .html_url >> "$GITHUB_STEP_SUMMARY"
+          Manual review and merge only." --jq .number)
+          echo "https://github.com/$GITHUB_REPOSITORY/pull/$number" >> "$GITHUB_STEP_SUMMARY"
+          dispatch "$branch" "$number"

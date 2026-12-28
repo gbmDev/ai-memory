@@ -1,0 +1,66 @@
+name: Automated proposal contracts
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the open upstream proposal
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: proposal-contracts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Resolve the proposed merge without modifying either branch
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == gbmDev/ai-memory ]]
+          [[ "$GITHUB_REF_NAME" =~ ^gbm/upstream-[0-9a-f]{40}$ && "$PR" =~ ^[0-9]+$ ]]
+          for attempt in {1..12}; do
+            info=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '
+              .state == "open" and .base.ref == "gbm/custom" and
+              .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $sha
+            ' <<< "$info" >/dev/null
+            if jq -e '.mergeable == false' <<< "$info" >/dev/null; then
+              echo "Resolve proposal conflicts before testing." >&2
+              exit 1
+            fi
+            if jq -e '.mergeable == true and .merge_commit_sha != null' <<< "$info" >/dev/null; then
+              jq -r '"merge=" + .merge_commit_sha, "base=" + .base.sha' <<< "$info" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify both parents and run Windows contracts
+        shell: pwsh
+        env:
+          EXPECTED_MERGE: ${{ steps.resolve.outputs.merge }}
+          EXPECTED_BASE: ${{ steps.resolve.outputs.base }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_MERGE -or
+              (git rev-parse HEAD^1) -ne $env:EXPECTED_BASE -or
+              (git rev-parse HEAD^2) -ne $env:GITHUB_SHA) {
+            throw 'Proposal changed during checkout'
+          }
+          ./scripts/check-gbm-custom.ps1
