@@ -43,8 +43,9 @@ class WindowsMaintenance(unittest.TestCase):
                 exe.write_text(
                     '@echo off\ncopy /b "%~dp0fixture.tar.gz" "%~5" >nul\n'
                     f'exit /b {int(kind == "failed")}\n', encoding="ascii")
+                # The enumerator may spell a short or noncanonical path differently.
                 env = dict(os.environ, AI_MEMORY_EXE=str(exe), AI_MEMORY_DATA_DIR=str(data),
-                           AI_MEMORY_BACKUP_DIR=str(backups), CONTEXT_MODE_CLI="",
+                           AI_MEMORY_BACKUP_DIR=str(data / ".." / "backups"), CONTEXT_MODE_CLI="",
                            USERPROFILE=tmp, LOCALAPPDATA=tmp)
                 subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
                                 str(WINDOWS / "ai-memory-maintenance.ps1"), "-KeepBackups", "1"],

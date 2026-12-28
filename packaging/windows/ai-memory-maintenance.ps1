@@ -43,6 +43,8 @@ Note '--- start'
 # 1. Backup with rotation. Old backups are removed only after a new one exists.
 if (Test-Path $Bin) {
   New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+  # Capture candidates before publishing. A short path may expand during enumeration.
+  $previous = @(Get-ChildItem -LiteralPath $BackupDir -File -Filter 'weekly-*.tar.gz' -ErrorAction Stop)
   $dest = Join-Path $BackupDir ('weekly-{0}.tar.gz' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
   $pending = $dest + '.' + [guid]::NewGuid().ToString('N') + '.partial'
   $verify = Join-Path $PSScriptRoot 'verify-ai-memory-backup.py'
@@ -66,8 +68,7 @@ if (Test-Path $Bin) {
       }
     }
     Note ("backup ok: {0} ({1:N0} MB)" -f $dest, ((Get-Item $dest).Length / 1MB))
-    Get-ChildItem $BackupDir -File -Filter 'weekly-*.tar.gz' | Where-Object { $_.FullName -ne $dest } |
-      Sort-Object LastWriteTime -Descending | Select-Object -Skip ($KeepBackups - 1) |
+    $previous | Sort-Object LastWriteTime -Descending | Select-Object -Skip ($KeepBackups - 1) |
       ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; Note "old backup removed: $($_.Name)" }
   } else {
     if (Test-Path -LiteralPath $pending -PathType Leaf) {
