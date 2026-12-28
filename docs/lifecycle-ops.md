@@ -4,6 +4,15 @@ Reference for the destructive / state-touching ai-memory commands.
 Read this before running anything that mutates wiki + db, especially
 on a homelab box where mistakes are harder to undo.
 
+## Local reviewed retention
+
+POST `/admin/forget-sweep-reviewed` with explicit `workspace`, `project` and
+`dry_run: true`. When `execution_available` is true, send the same scope with
+`dry_run: false` and the returned `preview_sha256` as `expected_preview_sha256`.
+A stale plan returns 409. Unsupported passes return 422 on confirmed apply.
+Concurrent replacements may be skipped. Check the report before retrying.
+The ordinary sweep remains independent.
+
 ## TL;DR - safety matrix
 
 | Command | Safe with server **running**? | Wipes data? | Reversible? | Notes |

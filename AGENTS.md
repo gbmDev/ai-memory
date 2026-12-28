@@ -159,6 +159,21 @@ start/end HTML-comment markers, without disturbing the rest of the file.
 
 # AGENTS.md — ai-memory contributor guide
 
+## gbmDev fork updates
+
+For `gbmDev/ai-memory`, keep `main` available for upstream sync. Build and
+deploy the customized edition from `gbm/custom`. Start each update on a
+temporary branch from the current `origin/gbm/custom`, merge the selected
+`upstream/main` revision there, and open a pull request targeting
+`gbm/custom`. Preserve both histories. Never force-sync the custom branch
+or replace the deployment with a stock upstream binary.
+
+Before integration, run `./scripts/check-gbm-custom.ps1` on Windows and
+review the [maintenance checklist](packaging/windows/README.md#fork-updates).
+Keep the workflow and its tests through conflict resolution. A green fork
+check covers the repository contracts only. Deployment requires separate
+verification of the external maintenance consumers and rollback data.
+
 This file is the single canonical instruction file for every AI coding agent
 working in this repository. Keep `CLAUDE.md` as a bare `@AGENTS.md` import
 so every Claude Code version loads it; do not duplicate rules into it.

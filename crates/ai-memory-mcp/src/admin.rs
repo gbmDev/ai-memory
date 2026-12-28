@@ -21,6 +21,7 @@
 //! - `POST /admin/reorg`          — retro-fit sessions to per-cwd projects.
 //! - `POST /admin/lint`           — run the M8 lint pass.
 //! - `POST /admin/forget-sweep`   — run the M8 retention sweep.
+//! - `POST /admin/forget-sweep-reviewed` — preview or apply exact cold-page eviction.
 //! - `POST /admin/embed`          — backfill embeddings for latest pages.
 //! - `POST /admin/commit`         — stage + commit the wiki tree via git.
 //! - `GET  /admin/checkpoints`    — list recent wiki git checkpoints.
@@ -68,6 +69,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use crate::compact_job::CompactJobStatus;
+use ai_memory_consolidate::reviewed_retention;
 use ai_memory_consolidate::{
     AutoImproveReviewConfig, AutoImproveTelemetryParams, AutoImproveTelemetryReport, Bootstrap,
     BootstrapConfig, BootstrapOutcome, BootstrapSource, ColdClusterDedup, CuratorParams,
@@ -817,6 +819,10 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/reorg", post(handle_reorg))
         .route("/admin/lint", post(handle_lint))
         .route("/admin/forget-sweep", post(handle_forget_sweep))
+        .route(
+            "/admin/forget-sweep-reviewed",
+            post(handle_forget_sweep_reviewed),
+        )
         .route("/admin/embed", post(handle_embed))
         .route("/admin/commit", post(handle_commit))
         .route("/admin/checkpoints", get(handle_checkpoints))
@@ -1595,6 +1601,8 @@ async fn handle_metrics(State(state): State<Arc<AdminState>>) -> Response {
 pub struct StatusReport {
     /// Server binary version (Cargo package version).
     pub version: String,
+    /// Contract exposed by the reviewed retention route on this server.
+    pub reviewed_retention_contract: &'static str,
     /// Absolute data directory the server uses (server-side path).
     pub data_dir: String,
     /// Bind address the HTTP transport is listening on.
@@ -1779,6 +1787,7 @@ async fn handle_status(State(state): State<Arc<AdminState>>) -> impl IntoRespons
                         .await;
                 let report = StatusReport {
                     version: env!("CARGO_PKG_VERSION").to_string(),
+                    reviewed_retention_contract: reviewed_retention::CONTRACT,
                     data_dir: state.data_dir.display().to_string(),
                     bind: state.bind.clone(),
                     db_path: state.db_path.display().to_string(),
@@ -4582,6 +4591,100 @@ async fn handle_forget_sweep(
         )
     })
     .map_err(|e| internal_err(e.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedForgetSweepRequest {
+    workspace: String,
+    project: String,
+    dry_run: bool,
+    expected_preview_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReviewedForgetSweepResponse {
+    contract: &'static str,
+    preview_sha256: String,
+    execution_available: bool,
+    blocker: Option<&'static str>,
+    report: reviewed_retention::ReviewedRetentionReport,
+}
+
+async fn handle_forget_sweep_reviewed(
+    State(state): State<Arc<AdminState>>,
+    axum::Extension(tuning): axum::Extension<SweepTuning>,
+    Json(req): Json<ReviewedForgetSweepRequest>,
+) -> Result<Json<ReviewedForgetSweepResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let error = |status, reason| (status, Json(serde_json::json!({"error": reason})));
+    let valid_scope = |value: &str| {
+        !value.trim().is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+    };
+    if !valid_scope(&req.workspace) || !valid_scope(&req.project) {
+        return Err(error(StatusCode::BAD_REQUEST, "explicit_scope_required"));
+    }
+    let expected = match (req.dry_run, req.expected_preview_sha256.as_deref()) {
+        (true, None) => None,
+        (false, Some(value))
+            if value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Some(value)
+        }
+        _ => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "invalid_preview_confirmation",
+            ));
+        }
+    };
+    let (workspace, project) =
+        lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
+    let plan = reviewed_retention::plan(
+        &state.reader,
+        workspace,
+        project,
+        &state.decay_params,
+        tuning.breadth_weight,
+    )
+    .await
+    .map_err(|failure| internal_err(failure.to_string()))?;
+    let blocker = if tuning.compact_cold_episodic
+        || tuning.token_call_tool_retention_days != 0
+        || tuning.retention.is_enabled()
+        || tuning.ledger_retention.is_enabled()
+    {
+        Some("configured_pass_requires_exact_target_support")
+    } else if plan.report.expired_pages != 0 || plan.report.tombstones != 0 {
+        Some("historical_versions_require_exact_target_support")
+    } else if plan.report.cold_pages == 0 {
+        Some("no_reviewed_candidates")
+    } else {
+        None
+    };
+    let preview_sha256 = plan.digest.clone();
+    let report = if let Some(expected) = expected {
+        if expected != preview_sha256 {
+            return Err(error(StatusCode::CONFLICT, "retention_preview_stale"));
+        }
+        if let Some(blocker) = blocker {
+            return Err(error(StatusCode::UNPROCESSABLE_ENTITY, blocker));
+        }
+        plan.apply(&state.wiki, expected)
+            .await
+            .ok_or_else(|| error(StatusCode::CONFLICT, "retention_preview_stale"))?
+    } else {
+        plan.report
+    };
+    Ok(Json(ReviewedForgetSweepResponse {
+        contract: reviewed_retention::CONTRACT,
+        preview_sha256,
+        execution_available: blocker.is_none(),
+        blocker,
+        report,
+    }))
 }
 
 // ---------------------------------------------------------------------
@@ -12727,13 +12830,21 @@ mod tests {
     }
 
     fn read_page_test_router() -> (TempDir, Router) {
+        read_page_test_router_with_decay(DecayParams::default())
+    }
+
+    fn read_page_test_router_with_decay(decay_params: DecayParams) -> (TempDir, Router) {
+        reviewed_test_router(decay_params, 0)
+    }
+
+    fn reviewed_test_router(decay_params: DecayParams, token_days: i64) -> (TempDir, Router) {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
             .unwrap()
             .with_store_reader(store.reader.clone());
         let web = ai_memory_web::router(store.reader.clone(), wiki.clone());
-        let router = admin_router(AdminState {
+        let state = AdminState {
             compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
@@ -12746,7 +12857,7 @@ mod tests {
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
-            decay_params: DecayParams::default(),
+            decay_params,
             contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             data_dir: tmp.path().to_path_buf(),
@@ -12758,8 +12869,140 @@ mod tests {
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
             trusted_proxy_identity: false,
-        });
+        };
+        let router = admin_router_with_token_tool_retention(
+            state,
+            0.0,
+            ObservationRetention::default(),
+            LedgerRetention::default(),
+            token_days,
+            false,
+        );
         (tmp, router.nest("/web", web))
+    }
+
+    async fn reviewed_forget_sweep_request(
+        router: &Router,
+        route: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(route)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn reviewed_forget_blocks_unbound_token_retention() {
+        let (_tmp, router) = reviewed_test_router(
+            DecayParams {
+                cold_threshold: 100.0,
+                ..DecayParams::default()
+            },
+            7,
+        );
+        let (status, _) = reviewed_forget_sweep_request(&router, "/admin/write-page",
+            serde_json::json!({"workspace":"default","project":"review","path":"notes/test.md","body":"old","tier":"episodic"})
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        let route = "/admin/forget-sweep-reviewed";
+        let preview = serde_json::json!({"workspace":"default","project":"review","dry_run":true});
+        let (_, plan) = reviewed_forget_sweep_request(&router, route, preview.clone()).await;
+        assert_eq!(plan["report"]["cold_pages"], 1);
+        assert_eq!(plan["execution_available"], false);
+        let (status, _) = reviewed_forget_sweep_request(&router, route,
+            serde_json::json!({"workspace":"default","project":"review","dry_run":false,"expected_preview_sha256":plan["preview_sha256"]})
+        ).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, after) = reviewed_forget_sweep_request(&router, route, preview).await;
+        assert_eq!(after["preview_sha256"], plan["preview_sha256"]);
+    }
+
+    #[tokio::test]
+    async fn reviewed_forget_sweep_rejects_drift_and_preserves_pinned_pages() {
+        let (_tmp, router) = read_page_test_router_with_decay(DecayParams {
+            cold_threshold: 100.0,
+            ..DecayParams::default()
+        });
+        let sweep = "/admin/forget-sweep-reviewed";
+        for (project, path, body, pinned) in [
+            ("review", "notes/old.md", "old", false),
+            ("review", "notes/pinned.md", "pinned", true),
+            ("other", "notes/old.md", "unrelated", false),
+        ] {
+            let (status, _) = reviewed_forget_sweep_request(
+                &router,
+                "/admin/write-page",
+                serde_json::json!({
+                    "workspace": "default", "project": project, "path": path,
+                    "body": body, "tier": "episodic", "pinned": pinned,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let preview_request =
+            serde_json::json!({"workspace":"default", "project":"review", "dry_run":true});
+        let (status, first) =
+            reviewed_forget_sweep_request(&router, sweep, preview_request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["report"]["cold_pages"], 1);
+        assert_eq!(first["report"]["applied"], 0);
+        let confirmed = first["preview_sha256"].as_str().unwrap();
+        let (status, _) = reviewed_forget_sweep_request(&router, sweep, serde_json::json!({
+            "workspace":"default", "project":"other", "dry_run":false, "expected_preview_sha256":confirmed,
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _) = reviewed_forget_sweep_request(&router, "/admin/write-page", serde_json::json!({
+            "workspace":"default", "project":"review", "path":"notes/old.md", "body":"replaced", "tier":"episodic",
+        })).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = reviewed_forget_sweep_request(&router, sweep, serde_json::json!({
+            "workspace":"default", "project":"review", "dry_run":false, "expected_preview_sha256":confirmed,
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, fresh) =
+            reviewed_forget_sweep_request(&router, sweep, preview_request.clone()).await;
+        assert_eq!(fresh["report"]["candidates_evaluated"], 2);
+        assert_ne!(fresh["preview_sha256"], first["preview_sha256"]);
+
+        let (status, applied) = reviewed_forget_sweep_request(
+            &router,
+            sweep,
+            serde_json::json!({
+                "workspace":"default", "project":"review", "dry_run":false,
+                "expected_preview_sha256":fresh["preview_sha256"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(applied["report"]["applied"], 1);
+        let (_, after) = reviewed_forget_sweep_request(&router, sweep, preview_request).await;
+        assert_eq!(after["report"]["candidates_evaluated"], 1);
+        assert_eq!(after["report"]["cold_pages"], 0);
+        let (_, other) = reviewed_forget_sweep_request(
+            &router,
+            sweep,
+            serde_json::json!({
+                "workspace":"default", "project":"other", "dry_run":true,
+            }),
+        )
+        .await;
+        assert_eq!(other["report"]["candidates_evaluated"], 1);
     }
 
     /// The exported tarball is a valid OKF v0.3 bundle: fresh index.md

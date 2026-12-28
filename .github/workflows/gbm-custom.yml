@@ -1,0 +1,20 @@
+name: gbmDev customizations
+on:
+  push:
+    branches: [gbm/custom]
+  pull_request:
+    branches: [gbm/custom]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    if: github.repository == 'gbmDev/ai-memory'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify reviewed retention and Windows maintenance
+        shell: pwsh
+        run: ./scripts/check-gbm-custom.ps1

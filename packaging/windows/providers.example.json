@@ -1,0 +1,28 @@
+{
+  "_comment": "Copy to providers.json next to ai-memory-ensure.ps1. Tiers are probed in order (GET <base_url>/models); the first one that answers wins. model 'auto' takes the first model the endpoint lists. A tier with start_script is started only by 'ai-memory-ensure.ps1 -StartServices'.",
+  "tiers": [
+    {
+      "name": "local-bridge",
+      "provider": "openai-compat",
+      "model": "auto",
+      "base_url": "http://127.0.0.1:8099/v1",
+      "api_key_env": "LOCAL_BRIDGE_TOKEN",
+      "api_key_dotenv": "C:\\path\\to\\bridge\\.env",
+      "start_script": "C:\\path\\to\\bridge\\start-bridge.ps1",
+      "start_args": ["-BindAddress", "127.0.0.1"],
+      "start_cwd": "C:\\path\\to\\bridge"
+    },
+    {
+      "name": "lmstudio",
+      "provider": "openai-compat",
+      "model": "auto",
+      "base_url": "http://127.0.0.1:1234/v1"
+    },
+    {
+      "name": "ollama",
+      "provider": "openai-compat",
+      "model": "auto",
+      "base_url": "http://127.0.0.1:11434/v1"
+    }
+  ]
+}

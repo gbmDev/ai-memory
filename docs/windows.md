@@ -524,6 +524,11 @@ user unit without lingering and a macOS LaunchAgent. For a server that runs
 before anyone signs in, or for other users of the machine, use a real Windows
 service through WinSW, below, and pass `--no-service` to `setup`.
 
+[`packaging/windows/`](../packaging/windows/README.md) has helper scripts that
+work alongside the logon entry. They cover a fail-open start from session
+hooks with LLM provider fallback, weekly backup and wiki upkeep, and a fix for
+a server port that WinNAT / Hyper-V has reserved (`os error 10013`).
+
 ### Antivirus / EDR
 
 Behaviour-based endpoint protection watches for programs that make

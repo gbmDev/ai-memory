@@ -11,7 +11,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Added
+
+- Added local Windows helpers for server startup, backups, log rotation,
+  wiki maintenance and port reservation under `packaging/windows/`.
+- Added a local admin route for reviewing cold pages before eviction.
+
 ### Fixed
+
+- Protected local Windows backup rotation against failed commands and corrupt
+  SQLite archives using a Python 3 verification helper.
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker

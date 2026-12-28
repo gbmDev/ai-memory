@@ -3,7 +3,7 @@
 //! M7a delivers the single-page variant: rewrite one
 //! `sessions/<id>.md` page from raw observations via an LLM. The
 //! store's sha256-equality short-circuit + supersession chain means
-//! the rewrite is a *version*, not a destructive overwrite —
+//! the rewrite is a *version*, not a destructive overwrite â€”
 //! exactly the Karpathy pattern.
 //!
 //! M7b extends this to multi-page atomic fan-out.
@@ -30,6 +30,7 @@ mod path_sanitize;
 pub mod profile;
 pub mod projection;
 mod prompt_template;
+pub mod reviewed_retention;
 mod slug_digest;
 pub mod source_files;
 pub mod sweep;
