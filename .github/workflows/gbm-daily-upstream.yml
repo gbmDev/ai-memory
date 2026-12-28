@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'gbmDev/ai-memory' && github.ref == 'refs/heads/main'
+    if: github.repository == 'gbmDev/ai-memory' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/gbm/test-ad385042cc7bc7836b94396f8b5dc3f662a2f177'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -33,11 +33,8 @@ jobs:
           }
           echo "Upstream: $upstream" >> "$GITHUB_STEP_SUMMARY"
           pending=$(ahead main)
-          if [[ "$pending" != 0 ]]; then
-            gh api -X POST "$repo/merge-upstream" -f branch=main
-            [[ $(ahead main) == 0 ]] || exit 1
-          fi
-          main=$(gh api "$repo/branches/main" --jq .commit.sha)
+          [[ "$pending" == 0 ]]
+          main="$GITHUB_SHA"
           echo "Fork main: $main" >> "$GITHUB_STEP_SUMMARY"
           dispatch() {
             local proposal="$1" number="$2"
@@ -46,10 +43,8 @@ jobs:
               --ref "$proposal" -f "pr=$number"
           }
           changes=$(ahead gbm%2Fcustom)
-          if [[ "$changes" == 0 ]]; then
-            echo 'No upstream changes pending.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          [[ "$changes" == 0 ]]
+          upstream=ad385042cc7bc7836b94396f8b5dc3f662a2f177
           existing=$(gh api --paginate "$repo/pulls?state=open&base=gbm%2Fcustom&per_page=100" \
             --jq '.[] | select(.head.repo.full_name == "gbmDev/ai-memory" and (.head.ref | startswith("gbm/upstream-"))) | .html_url')
           if [[ -n "$existing" ]]; then
@@ -79,12 +74,7 @@ jobs:
             exit 1
           fi
           number=$(gh api -X POST "$repo/pulls" -f head="$branch" -f base=gbm/custom \
-            -f title="Upstream ai-memory ${upstream:0:12}" \
-            -f body="Upstream: https://github.com/akitaonrails/ai-memory/commit/$upstream
-
-          Snapshot of fork main: $main. Review conflicts on this proposal branch only.
-          The Windows contracts run automatically. Update the proposal with gbm/custom before integration.
-          Require contracts, verify Windows backup rotation and scoped dry runs, and check external maintenance compatibility before deployment.
-          Manual review and merge only." --jq .number)
+            -f title="[TEST ONLY] Automated Windows contracts - do not merge" \
+            -f body="Temporary end-to-end test of the GitHub Actions bot. Close without merging." --jq .number)
           echo "https://github.com/$GITHUB_REPOSITORY/pull/$number" >> "$GITHUB_STEP_SUMMARY"
           dispatch "$branch" "$number"
